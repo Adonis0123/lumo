@@ -45,6 +45,14 @@ pub fn run() {
                         if let Err(e) = manager.ensure_running().await {
                             log::warn!("Daemon setup warning: {}", e);
                         }
+
+                        // On non-macOS, store the child process handle in Tauri state
+                        // so it lives as long as the app. kill_on_drop ensures cleanup.
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            use tauri::Manager;
+                            app_handle.manage(manager.into_child());
+                        }
                     }
                     Err(e) => log::error!("Failed to init daemon manager: {}", e),
                 }

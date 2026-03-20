@@ -5,25 +5,39 @@ use anyhow::{Context, Result};
 use tauri::Manager;
 
 use super::health::check_daemon_health;
+
+#[cfg(target_os = "macos")]
 use super::plist;
+
+#[cfg(not(target_os = "macos"))]
+use super::process::DaemonChild;
 
 /// Expected daemon version — read from crates/daemon/Cargo.toml at compile time.
 const EXPECTED_VERSION: &str = env!("DAEMON_VERSION");
 
 /// Daemon binary name.
+#[cfg(windows)]
+const DAEMON_BINARY: &str = "lumo-daemon.exe";
+#[cfg(not(windows))]
 const DAEMON_BINARY: &str = "lumo-daemon";
 
 pub struct DaemonManager {
     /// ~/.lumo/bin/lumo-daemon
     binary_path: PathBuf,
-    /// ~/Library/LaunchAgents/com.lumo.daemon.plist
-    plist_path: PathBuf,
-    /// ~/Library/Logs/com.lumo.daemon/
+    /// Log directory for daemon output
     log_dir: PathBuf,
     /// User home directory
     home_dir: PathBuf,
     /// Source binary path (from app bundle or dev target dir)
     source_binary: PathBuf,
+
+    /// macOS: ~/Library/LaunchAgents/com.lumo.daemon.plist
+    #[cfg(target_os = "macos")]
+    plist_path: PathBuf,
+
+    /// Non-macOS: child process handle
+    #[cfg(not(target_os = "macos"))]
+    child: DaemonChild,
 }
 
 impl DaemonManager {
@@ -31,18 +45,28 @@ impl DaemonManager {
         let home_dir = dirs::home_dir().context("Could not determine home directory")?;
 
         let binary_path = home_dir.join(".lumo/bin").join(DAEMON_BINARY);
+        let source_binary = Self::resolve_source_binary(app_handle)?;
+
+        #[cfg(target_os = "macos")]
         let plist_path = home_dir
             .join("Library/LaunchAgents")
             .join("com.lumo.daemon.plist");
+
+        #[cfg(target_os = "macos")]
         let log_dir = home_dir.join("Library/Logs/com.lumo.daemon");
-        let source_binary = Self::resolve_source_binary(app_handle)?;
+
+        #[cfg(not(target_os = "macos"))]
+        let log_dir = home_dir.join(".lumo/logs");
 
         Ok(Self {
             binary_path,
-            plist_path,
             log_dir,
             home_dir,
             source_binary,
+            #[cfg(target_os = "macos")]
+            plist_path,
+            #[cfg(not(target_os = "macos"))]
+            child: DaemonChild::new(),
         })
     }
 
@@ -68,8 +92,7 @@ impl DaemonManager {
         if self.binary_path.exists() && self.is_executable() {
             // Binary exists but service is not running — try to load.
             log::info!("Daemon binary found but not running. Starting...");
-            self.install_plist()?;
-            plist::load_service(&self.plist_path).await?;
+            self.start_service().await?;
             return self.wait_for_health().await;
         }
 
@@ -86,24 +109,59 @@ impl DaemonManager {
     /// Upgrade: stop service, replace binary, restart.
     /// If installation fails, attempt to reload the old service.
     async fn upgrade(&self) -> Result<()> {
-        plist::unload_service(&self.plist_path).await?;
+        self.stop_service().await?;
 
         if let Err(e) = self.do_install().await {
             log::error!("Upgrade failed, reloading old service: {}", e);
-            let _ = plist::load_service(&self.plist_path).await;
+            let _ = self.start_service().await;
             return Err(e);
         }
 
         Ok(())
     }
 
-    /// Shared install steps: directories, binary, plist, load, health check.
+    /// Shared install steps: directories, binary, service file, start, health check.
     async fn do_install(&self) -> Result<()> {
         self.ensure_directories()?;
         self.install_binary()?;
-        self.install_plist()?;
-        plist::load_service(&self.plist_path).await?;
+        self.start_service().await?;
         self.wait_for_health().await
+    }
+
+    /// Start the daemon service (platform-specific).
+    async fn start_service(&self) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            self.install_plist()?;
+            plist::load_service(&self.plist_path).await
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.child
+                .spawn(&self.binary_path, &self.log_dir, &self.home_dir)
+                .await
+        }
+    }
+
+    /// Stop the daemon service (platform-specific).
+    async fn stop_service(&self) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            plist::unload_service(&self.plist_path).await
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.child.kill().await
+        }
+    }
+
+    /// Transfer ownership of the DaemonChild to be stored in Tauri state.
+    /// Only available on non-macOS platforms.
+    #[cfg(not(target_os = "macos"))]
+    pub fn into_child(self) -> DaemonChild {
+        self.child
     }
 
     /// Copy daemon binary to ~/.lumo/bin/.
@@ -127,6 +185,7 @@ impl DaemonManager {
     }
 
     /// Write (or overwrite) the launchd plist file.
+    #[cfg(target_os = "macos")]
     fn install_plist(&self) -> Result<()> {
         let content = plist::render_plist(&self.binary_path, &self.log_dir, &self.home_dir);
 
